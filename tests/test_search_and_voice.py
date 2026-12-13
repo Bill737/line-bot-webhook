@@ -32,8 +32,12 @@ class SearchAndVoiceTests(unittest.TestCase):
         sleep.assert_called_once_with(0.8)
 
     def test_fish_direction_is_playful_but_serious_when_needed(self):
-        self.assertIn("mischievous", main.add_fish_emotion_direction("來玩個猜謎吧！"))
-        self.assertIn("no joking", main.add_fish_emotion_direction("我最近很害怕。"))
+        playful = main.add_fish_emotion_direction("來玩個猜謎吧！")
+        serious = main.add_fish_emotion_direction("我最近很害怕。")
+        self.assertIn("mischievous", playful)
+        self.assertIn("no joking", serious)
+        self.assertEqual(playful.count("["), 1)
+        self.assertNotIn("[short pause]", playful)
 
 
 if __name__ == "__main__":

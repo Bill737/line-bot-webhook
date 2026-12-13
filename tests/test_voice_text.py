@@ -10,10 +10,10 @@ class VoiceTextTests(unittest.TestCase):
         self.assertNotIn("參考來源", prepared)
         self.assertIn("答案在這裡", prepared)
 
-    def test_requests_clear_mandarin_delivery_and_sentence_pauses(self):
+    def test_requests_clear_mandarin_delivery_without_inline_pause_tags(self):
         prepared = prepare_voice_text("第一句。第二句！")
         self.assertTrue(prepared.startswith("[clear Mandarin pronunciation"))
-        self.assertIn("[short pause]", prepared)
+        self.assertNotIn("[short pause]", prepared)
         self.assertIn("moderate pace", prepared)
 
 

@@ -30,7 +30,7 @@ from google.genai import types
 from pydantic import BaseModel, Field
 from memo_logic import normalize_auto_memo_operations
 from persona import HU_TAO_BEHAVIOR_GUIDANCE
-from voice_text import normalize_voice_text, prepare_voice_text
+from voice_text import normalize_voice_text
 from free_music_generator import generate_free_song
 
 load_dotenv()
@@ -1374,20 +1374,9 @@ def add_fish_emotion_direction(text: str) -> str:
     else:
         delivery = "[clear Mandarin, bright, lively, playful and warm, witty and lightly mischievous]"
 
-    pause_count = 0
-
-    def add_clause_pause(match: re.Match[str]) -> str:
-        nonlocal pause_count
-        punctuation = match.group(1)
-        if pause_count >= 3:
-            return punctuation
-        pause_count += 1
-        return f"{punctuation} [short pause]"
-
-    # Commas and semicolons mark spoken clauses. Keep sentence-final pauses
-    # natural, and cap added pauses so longer replies don't become stop-and-go.
-    paced_text = re.sub(r"([，,；;][」』”’\"']*)(?=\s*\S)", add_clause_pause, normalized_text)
-    return f"{delivery} {prepare_voice_text(paced_text)}"
+    # Keep punctuation as the only pause signal. Do not inject inline Fish
+    # tags here: they can be interpreted as spoken content and cause glitches.
+    return f"{delivery} {normalized_text}"
 
 
 def _fish_audio_response_is_valid(response: requests.Response) -> bool:

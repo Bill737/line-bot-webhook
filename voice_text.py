@@ -22,7 +22,8 @@ def normalize_voice_text(text: str) -> str:
         if boundary >= MAX_VOICE_TEXT_CHARS // 2:
             clipped = clipped[: boundary + 1]
         spoken = clipped.rstrip("，,；;") + "。"
-    spoken = re.sub(r"([。！？!?])\s*", r"\1 [short pause] ", spoken)
+    # Let the TTS model infer pauses from real punctuation. Inline pause tags
+    # can be spoken as artifacts or cause an audible throat catch between clips.
     spoken = re.sub(r"\s+", " ", spoken).strip()
     return spoken
 
