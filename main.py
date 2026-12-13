@@ -30,7 +30,7 @@ from google.genai import types
 from pydantic import BaseModel, Field
 from memo_logic import normalize_auto_memo_operations
 from persona import HU_TAO_BEHAVIOR_GUIDANCE
-from voice_text import prepare_voice_text
+from voice_text import normalize_voice_text, prepare_voice_text
 from free_music_generator import generate_free_song
 
 load_dotenv()
@@ -325,7 +325,11 @@ WEATHER_CITY_ALIASES = {
 WEATHER_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 WEB_SEARCH_TRIGGER = re.compile(
-    r"最新|最近|即時|現在的|目前的|今天的|今日的|本週|本周|今年|新聞|消息|趨勢|行情|股價|匯率|價格|票價|賽程|比分|排名|上映|發售|更新|版本|法規|政策|歌曲|歌手|專輯|音樂|MV|歌詞|作曲|作詞|曲名|播放|音源|artist|album|song|music|lyrics|查一下|查查|查找|查詢|查資料|查資訊|搜尋|搜索|上網|網路|網絡|瀏覽|梭巡|找資料|找資訊|推薦|介紹|資料來源|來源|是真的嗎|有沒有改|截至|請問|什麼是|怎麼|如何|為什麼|誰是|哪裡|latest|current|recent|today|news|search|price|stock|exchange rate|schedule|score|ranking|release|update|regulation",
+    r"查一下|查查|查找|查詢|查資料|查資訊|搜尋|搜索|上網查|網路查|網絡查|瀏覽|梭巡|找資料|找資訊|google一下|google搜尋|search|look\s*up|web\s*search",
+    re.I,
+)
+WEB_SEARCH_WHAT_IS_THIS_TRIGGER = re.compile(
+    r"(?:這|這個|這張|這篇|這段|這個網站|這個網址)是什麼|what(?:'s| is)\s+(?:this|that)",
     re.I,
 )
 
@@ -335,13 +339,13 @@ def is_weather_request(text: str) -> bool:
 
 
 def should_use_web_search(text: str) -> bool:
-    """Enable Google Search only for requests where fresh web data is useful."""
+    """Enable Google Search only after an explicit lookup request."""
     if not WEB_SEARCH_ENABLED:
         return False
     normalized = text.strip()
     if not normalized or normalized.startswith(("記事", "提醒", "記憶", "最近聊天", "對話記錄")):
         return False
-    return bool(WEB_SEARCH_TRIGGER.search(normalized) or re.search(r"https?://|www\.", normalized, re.I))
+    return bool(WEB_SEARCH_TRIGGER.search(normalized) or WEB_SEARCH_WHAT_IS_THIS_TRIGGER.search(normalized))
 
 
 def web_urls(text: str) -> list[str]:
@@ -1350,7 +1354,7 @@ def expressive_reply_messages(text: str) -> list[dict[str, Any]]:
 
 
 def add_fish_emotion_direction(text: str) -> str:
-    """Use one delivery direction and a few clause pauses per reply."""
+    """Use one stable, Hu-Tao-inspired delivery direction per audio clip."""
     normalized_text = re.sub(r"\s+", " ", text).strip()
     if not normalized_text:
         return normalized_text
@@ -1360,15 +1364,15 @@ def add_fish_emotion_direction(text: str) -> str:
     # Pick a single direction for the whole reply so transitions happen only
     # between separate audio messages, never inside one generated clip.
     if re.search(r"自殺|自傷|輕生|喪親|過世|癌症|急診|葬禮|性侵|霸凌|難過|痛苦|害怕|擔心|抱歉|對不起|失去", normalized_text):
-        delivery = "[gentle and calm]"
+        delivery = "[clear Mandarin, gentle and calm, warm and respectful, no joking]"
     elif re.search(r"[？?]\s*[」』”’\"']*$", normalized_text):
-        delivery = "[curious, bright and playful]"
+        delivery = "[clear Mandarin, curious, bright and playful, lightly mischievous]"
     elif re.search(r"[！!]\s*[」』”’\"']*$", normalized_text):
-        delivery = "[lively, bright and playful]"
+        delivery = "[clear Mandarin, lively, bright and playful, youthful, expressive and lightly mischievous]"
     elif re.search(r"恭喜|太好了|開心|成功|喜歡|期待|好耶|謝謝|感謝", normalized_text):
-        delivery = "[warm, bright and happy]"
+        delivery = "[clear Mandarin, warm, bright and happy, with a playful smile]"
     else:
-        delivery = "[bright, lively, playful and warm]"
+        delivery = "[clear Mandarin, bright, lively, playful and warm, witty and lightly mischievous]"
 
     pause_count = 0
 
@@ -1384,6 +1388,41 @@ def add_fish_emotion_direction(text: str) -> str:
     # natural, and cap added pauses so longer replies don't become stop-and-go.
     paced_text = re.sub(r"([，,；;][」』”’\"']*)(?=\s*\S)", add_clause_pause, normalized_text)
     return f"{delivery} {prepare_voice_text(paced_text)}"
+
+
+def _fish_audio_response_is_valid(response: requests.Response) -> bool:
+    """Reject successful HTTP responses that are actually JSON/error pages."""
+    body = response.content or b""
+    content_type = response.headers.get("content-type", "").lower()
+    return bool(body) and (content_type.startswith("audio/") or body[:3] == b"ID3" or body[:2] == b"\xff\xfb")
+
+
+def request_fish_audio(payload: dict[str, Any]) -> bytes | None:
+    """Call Fish with bounded retries for transient capacity/network errors."""
+    retry_statuses = {408, 409, 425, 429, 500, 502, 503, 504}
+    for attempt in range(3):
+        try:
+            response = requests.post(
+                "https://api.fish.audio/v1/tts",
+                headers={
+                    "Authorization": f"Bearer {FISH_AUDIO_API_KEY}",
+                    "Content-Type": "application/json",
+                    "model": VOICE_REPLY_MODEL,
+                },
+                json=payload,
+                timeout=(10, 90),
+            )
+            if response.ok and _fish_audio_response_is_valid(response):
+                return response.content
+            if response.status_code not in retry_statuses:
+                logger.warning("Fish Audio voice generation failed with HTTP %s", response.status_code)
+                return None
+            logger.warning("Fish Audio temporary HTTP %s on attempt %s/3", response.status_code, attempt + 1)
+        except requests.RequestException as error:
+            logger.warning("Fish Audio temporary network error on attempt %s/3: type=%s", attempt + 1, type(error).__name__)
+        if attempt < 2:
+            time.sleep(0.8 * (2 ** attempt))
+    return None
 
 
 SING_COMMAND_PATTERN = re.compile(
@@ -1516,31 +1555,21 @@ def generate_and_push_song(target: str, song_request: str) -> None:
 def synthesize_voice_reply(text: str) -> tuple[str, int] | None:
     """Create a short-lived MP3 with Fish Audio or Gemini TTS."""
     provider_key = FISH_AUDIO_API_KEY if VOICE_REPLY_PROVIDER == "fish" else GEMINI_API_KEY
-    if not VOICE_REPLY_ENABLED or not provider_key or not text.strip() or len(text) > 6000:
+    voice_text = normalize_voice_text(text)
+    if not VOICE_REPLY_ENABLED or not provider_key or not voice_text:
         return None
     try:
         if VOICE_REPLY_PROVIDER == "fish":
             if not FISH_AUDIO_REFERENCE_ID:
                 logger.warning("Fish Audio voice reference ID is not configured")
                 return None
-            tts_response = requests.post(
-                "https://api.fish.audio/v1/tts",
-                headers={
-                    "Authorization": f"Bearer {FISH_AUDIO_API_KEY}",
-                    "Content-Type": "application/json",
-                    "model": VOICE_REPLY_MODEL,
-                },
-                json={
-                    "text": add_fish_emotion_direction(text),
-                    "reference_id": FISH_AUDIO_REFERENCE_ID,
-                    "format": "mp3",
-                },
-                timeout=(10, 60),
-            )
-            if not tts_response.ok:
-                logger.warning("Fish Audio voice generation failed with HTTP %s", tts_response.status_code)
+            mp3_bytes = request_fish_audio({
+                "text": add_fish_emotion_direction(voice_text),
+                "reference_id": FISH_AUDIO_REFERENCE_ID,
+                "format": "mp3",
+            })
+            if not mp3_bytes:
                 return None
-            mp3_bytes = tts_response.content
             mp3_output = mp3_bytes
         elif VOICE_REPLY_PROVIDER == "gemini":
             tts_response = requests.post(
@@ -1552,7 +1581,7 @@ def synthesize_voice_reply(text: str) -> tuple[str, int] | None:
                             "請把『朗讀內容』逐字用國語念出來。每個字都要清晰、完整、不可吞音，"
                             "語速中等偏慢，句子之間保留自然停頓；聲音自然、年輕、明亮活潑，"
                             "帶一點俏皮和親切感；保留所選聲線本身的音色，不要改變說話者身分。\n"
-                            f"朗讀內容：\n{text}"
+                            f"朗讀內容：\n{voice_text}"
                         )
                     }]}],
                     "generationConfig": {

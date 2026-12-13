@@ -4,9 +4,10 @@ import re
 
 
 VOICE_DIRECTION = "[clear Mandarin pronunciation, articulate every word, moderate pace, gentle sentence pauses]"
+MAX_VOICE_TEXT_CHARS = 1800
 
 
-def prepare_voice_text(text: str) -> str:
+def normalize_voice_text(text: str) -> str:
     spoken = text.strip()
     spoken = re.split(r"\n\s*參考(?:來源|資料)\s*[：:]", spoken, maxsplit=1)[0]
     spoken = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", spoken)
@@ -15,6 +16,17 @@ def prepare_voice_text(text: str) -> str:
     spoken = re.sub(r"\s+", " ", spoken).strip()
     if not spoken:
         return ""
+    if len(spoken) > MAX_VOICE_TEXT_CHARS:
+        clipped = spoken[:MAX_VOICE_TEXT_CHARS]
+        boundary = max(clipped.rfind(mark) for mark in "。！？!?；;，,")
+        if boundary >= MAX_VOICE_TEXT_CHARS // 2:
+            clipped = clipped[: boundary + 1]
+        spoken = clipped.rstrip("，,；;") + "。"
     spoken = re.sub(r"([。！？!?])\s*", r"\1 [short pause] ", spoken)
     spoken = re.sub(r"\s+", " ", spoken).strip()
-    return f"{VOICE_DIRECTION} {spoken}"
+    return spoken
+
+
+def prepare_voice_text(text: str) -> str:
+    spoken = normalize_voice_text(text)
+    return f"{VOICE_DIRECTION} {spoken}" if spoken else ""
