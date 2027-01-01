@@ -93,6 +93,12 @@ MEMORY_RETENTION_DAYS = 7
 MEMORY_PROMPT_MAX_TURNS = 8
 MEMORY_PROMPT_MAX_CHARS = 6000
 MEMORY_NOTE_PROMPT_MAX_CHARS = 5000
+try:
+    REMINDER_WATCHDOG_INTERVAL_SECONDS = max(
+        5, min(60, int(os.getenv("REMINDER_WATCHDOG_INTERVAL_SECONDS", "15")))
+    )
+except ValueError:
+    REMINDER_WATCHDOG_INTERVAL_SECONDS = 15
 HU_TAO_SYSTEM_INSTRUCTION = os.getenv(
     "BOT_SYSTEM_INSTRUCTION",
     """請以《原神》胡桃的身分與個性和使用者互動，使用自然、親切的繁體中文。
@@ -653,8 +659,11 @@ def memory_storage_diagnostics(user_id: str | None = None) -> dict[str, Any]:
         "tables": [],
         "last_conversation_write": None,
         "last_memory_write": None,
+        "last_note_write": None,
+        "last_reminder_write": None,
         "user_conversation_rows": None,
         "user_note_rows": None,
+        "pending_reminder_rows": None,
     }
     try:
         with open_database() as connection:
@@ -692,11 +701,23 @@ def memory_storage_diagnostics(user_id: str | None = None) -> dict[str, Any]:
                 ).fetchone()
                 result["user_note_rows"] = row["n"] if DATABASE_URL else row[0]
                 row = connection.execute(
+                    "SELECT MAX(updated_at) AS last_at FROM user_notes WHERE user_id=?",
+                    (user_id,),
+                ).fetchone()
+                result["last_note_write"] = row["last_at"] if DATABASE_URL else row[0]
+                row = connection.execute(
                     "SELECT updated_at FROM user_memory WHERE user_id=?",
                     (user_id,),
                 ).fetchone()
                 if row:
                     result["last_memory_write"] = row["updated_at"] if DATABASE_URL else row[0]
+                row = connection.execute(
+                    "SELECT COUNT(*) AS n, MAX(created_at) AS last_at FROM reminders "
+                    "WHERE user_id=? AND status='pending'",
+                    (user_id,),
+                ).fetchone()
+                result["pending_reminder_rows"] = row["n"] if DATABASE_URL else row[0]
+                result["last_reminder_write"] = row["last_at"] if DATABASE_URL else row[1]
     except Exception as error:
         result["error_type"] = type(error).__name__
     return result
@@ -1055,6 +1076,8 @@ def handle_personal_command(user_id: str, text: str) -> str | None:
         diagnostics = memory_storage_diagnostics(user_id)
         last_conversation = diagnostics.get("last_conversation_write")
         last_memory = diagnostics.get("last_memory_write")
+        last_note = diagnostics.get("last_note_write")
+        last_reminder = diagnostics.get("last_reminder_write")
         def diagnostic_time(value: Any) -> str:
             if value is None:
                 return "尚無"
@@ -1077,6 +1100,8 @@ def handle_personal_command(user_id: str, text: str) -> str | None:
             f"熟悉度｜{affection}/100；累計互動 {interactions} 次。\n"
             f"資料庫｜{diagnostics['storage']}；{write_status}；位置：{diagnostics['location']}。\n"
             f"最近對話寫入｜{diagnostic_time(last_conversation)}（台灣時間）；最近記憶摘要寫入｜{diagnostic_time(last_memory)}。\n"
+            f"備忘即時狀態｜{diagnostics['user_note_rows'] or 0} 筆；最近寫入 {diagnostic_time(last_note)}。\n"
+            f"提醒即時狀態｜待提醒 {diagnostics['pending_reminder_rows'] or 0} 筆；最近寫入 {diagnostic_time(last_reminder)}；看守每 {REMINDER_WATCHDOG_INTERVAL_SECONDS} 秒檢查。\n"
             "時間／位置規則｜以 Asia/Taipei（UTC+8）作為伺服器時間基準；不假裝讀取手機 GPS，只有使用者明確說出的城市才會用於查詢。\n"
             "可傳「備忘列表」查看；用「記住：內容」新增、「備忘修改 編號 新內容」更新、「備忘搜尋 關鍵字」查找。"
             "傳「最近聊天」查看近七天內容；傳「記憶狀態」可再次確認寫入；傳「忘記我」可清除個人記憶、對話、記事與提醒。"
@@ -1093,7 +1118,7 @@ def handle_personal_command(user_id: str, text: str) -> str | None:
                 "INSERT INTO user_notes(user_id, title, content, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
                 (user_id, title, content),
             )
-            return f"備忘已記下：{title}\n傳「備忘列表」查看，或「備忘修改 編號 新內容」更新。"
+            return f"備忘已即時寫入：{title}\n傳「備忘列表」查看，或「備忘修改 編號 新內容」更新。"
         if command in {"記事", "記事列表", "記事 列表", "備忘", "備忘列表", "備忘 列表", "備忘錄", "我的備忘"}:
             rows = connection.execute(
                 "SELECT id, title, content, updated_at FROM user_notes WHERE user_id=? AND archived=0 ORDER BY updated_at DESC, id DESC LIMIT 50",
@@ -1128,7 +1153,7 @@ def handle_personal_command(user_id: str, text: str) -> str | None:
                 "UPDATE user_notes SET title=?, content=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=? AND archived=0",
                 (title, content, note_id, user_id),
             )
-            return "備忘修改完成。" if result.rowcount else "找不到這筆備忘，先傳「備忘列表」查看編號。"
+            return "備忘已即時更新。" if result.rowcount else "找不到這筆備忘，先傳「備忘列表」查看編號。"
         archive_match = re.fullmatch(r"(?:記事|備忘|備忘錄)(?:封存|恢復)\s+(\d+)", command)
         if archive_match:
             note_id = int(archive_match.group(1))
@@ -1137,11 +1162,11 @@ def handle_personal_command(user_id: str, text: str) -> str | None:
                 "UPDATE user_notes SET archived=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?",
                 (archived, note_id, user_id),
             )
-            return ("備忘已封存。" if archived else "備忘已恢復。") if result.rowcount else "找不到這筆備忘。"
+            return ("備忘已即時封存。" if archived else "備忘已即時恢復。") if result.rowcount else "找不到這筆備忘。"
         delete_match = re.fullmatch(r"(?:記事|備忘|備忘錄)(?:刪除|删除| 移除|刪除)\s+(\d+)", command)
         if delete_match:
             result = connection.execute("DELETE FROM user_notes WHERE id=? AND user_id=?", (int(delete_match.group(1)), user_id))
-            return "備忘刪除完成。" if result.rowcount else "找不到這筆備忘，先傳「備忘列表」查看編號。"
+            return "備忘已即時刪除。" if result.rowcount else "找不到這筆備忘，先傳「備忘列表」查看編號。"
         if command in {"備忘清空", "備忘 清空", "記事清空", "記事 清空"}:
             return "為了避免誤刪，請再傳一次「備忘清空確認」；這會刪除你的全部備忘。"
         if command in {"備忘清空確認", "備忘 清空確認", "記事清空確認", "記事 清空確認"}:
@@ -1206,7 +1231,7 @@ def handle_personal_command(user_id: str, text: str) -> str | None:
                 (user_id, content[:1000], due if DATABASE_URL else due.isoformat()),
             )
             schedule_near_term_dispatch(due)
-            return f"已加入資料庫（待提醒）。{minutes} 分鐘後（約 {due:%H:%M}，台灣時間）提醒你：{content}。可傳「提醒列表」確認；排程通常每 5 分鐘檢查。"
+            return f"已即時寫入提醒表。{minutes} 分鐘後（約 {due:%H:%M}，台灣時間）提醒你：{content}。可傳「提醒列表」確認；看守每 {REMINDER_WATCHDOG_INTERVAL_SECONDS} 秒檢查。"
         if command.startswith(("幾分鐘後提醒", "提醒我幾分鐘後", "提醒幾分鐘後")):
             return "可以提醒你喔，告訴我幾分鐘和提醒內容吧，例如：「提醒我 5 分鐘後 喝水」。"
         # Accept both the documented absolute date format and common Chinese
@@ -1255,7 +1280,7 @@ def handle_personal_command(user_id: str, text: str) -> str | None:
                 return "提醒時間要設在未來喔，格式：提醒 2026-11-05 09:30 記得帶傘（UTC+8）"
             connection.execute("INSERT INTO reminders(user_id, content, remind_at) VALUES (?, ?, ?)", (user_id, content[:1000], due if DATABASE_URL else due.isoformat()))
             schedule_near_term_dispatch(due)
-            return f"已加入資料庫（待提醒）。{due:%Y/%m/%d} 星期{'一二三四五六日'[due.weekday()]} {due:%H:%M}（台灣時間 UTC+8）提醒你：{content}。可傳「提醒列表」確認。"
+            return f"已即時寫入提醒表。{due:%Y/%m/%d} 星期{'一二三四五六日'[due.weekday()]} {due:%H:%M}（台灣時間 UTC+8）提醒你：{content}。可傳「提醒列表」確認。"
         if re.fullmatch(r"(?:提醒\s*列表|查看\s*提醒|查詢\s*提醒|提醒\s*list)", command, re.IGNORECASE):
             rows = connection.execute("SELECT id, content, remind_at FROM reminders WHERE user_id=? AND status='pending' ORDER BY remind_at LIMIT 30", (user_id,)).fetchall()
             removed_note = f"已清除 {expired_reminders_removed} 筆超過十分鐘的逾期提醒。\n" if expired_reminders_removed else ""
@@ -1328,7 +1353,7 @@ def _reminder_watchdog() -> None:
                 logger.info("Reminder watchdog sent %s reminder(s)", sent)
         except Exception as error:
             logger.warning("Reminder watchdog check failed: type=%s", type(error).__name__)
-        time.sleep(60)
+        time.sleep(REMINDER_WATCHDOG_INTERVAL_SECONDS)
 
 
 def start_reminder_watchdog() -> None:
@@ -1339,7 +1364,7 @@ def start_reminder_watchdog() -> None:
         REMINDER_WATCHDOG_STARTED = True
     thread = threading.Thread(target=_reminder_watchdog, name="reminder-watchdog", daemon=True)
     thread.start()
-    logger.info("Reminder watchdog started: interval=60s")
+    logger.info("Reminder watchdog started: interval=%ss", REMINDER_WATCHDOG_INTERVAL_SECONDS)
 
 
 def schedule_near_term_dispatch(due: datetime) -> None:
@@ -2282,7 +2307,9 @@ def health_check():
         "calendar_reminders_enabled": True,
         "minute_reminders_enabled": True,
         "reminder_watchdog_enabled": True,
-        "reminder_watchdog_interval_seconds": 60,
+        "reminder_watchdog_interval_seconds": REMINDER_WATCHDOG_INTERVAL_SECONDS,
+        "memo_realtime_write_status_enabled": True,
+        "reminder_realtime_write_status_enabled": True,
         "reminder_cleanup_enabled": True,
         "reminder_storage_mode": "temporary_pending_queue",
         "reminder_history_retained": False,
